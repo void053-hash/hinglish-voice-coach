@@ -32,3 +32,10 @@ A voice-first viva revision coach built for the **Learn a New Skill** track usin
 
 - Keep recordings to **15–30 seconds** per turn — Sarvam's synchronous Saaras REST API enforces a 30-second max duration per request.
 - If TTS fails for any reason, your transcript, score, and written coaching feedback are still preserved.
+
+## Live Demo
+Try the deployed app here: [Hinglish Voice Revision Coach](https://hinglish-voice-coach.streamlit.app)
+
+## Progress Log
+- **Day 1 (Dec 25):** Built and tested the core 3-model Hinglish voice loop (`Saaras v4` → `Sarvam 105B` → `Bulbul v4 Flash`) locally.
+- **Day 2 (Dec 26):** Deployed live on Streamlit Community Cloud and submitted Checkpoint 2 working demo.
