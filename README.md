@@ -39,3 +39,10 @@ Try the deployed app here: [Hinglish Voice Revision Coach](https://hinglish-voic
 ## Progress Log
 - **Day 1 (Dec 25):** Built and tested the core 3-model Hinglish voice loop (`Saaras v4` → `Sarvam 105B` → `Bulbul v4 Flash`) locally.
 - **Day 2 (Dec 26):** Deployed live on Streamlit Community Cloud and submitted Checkpoint 2 working demo.
+
+## Upcoming v2 Upgrades
+- **Strict turn-by-turn grading:** Scope follow-up evaluations to the latest answer so earlier mistakes aren't repeated.
+- **Reference notes & PDF grounding:** Upload topic notes/PDFs so the coach grades strictly against your syllabus.
+- **Re-record & retry flow:** Quick reset to re-attempt any viva question.
+- **Pipeline latency telemetry:** Live per-stage timing (`STT · LLM · TTS`) for every turn.
+
