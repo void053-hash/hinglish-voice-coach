@@ -1,22 +1,26 @@
-"""Sarvam AI service wrappers for the Hinglish Voice Revision Coach.
+"""Sarvam AI service wrappers for the Hinglish Voice Revision Coach (v2).
 
 Uses the official `sarvamai` Python SDK:
-- Saaras v4 (`saaras:v4`) for code-mixed Hinglish speech-to-text
-- Sarvam 105B (`sarvam-105b`) for structured evaluation and viva follow-up
-- Bulbul v4 Flash (`bulbul:v4-flash`) for Hinglish text-to-speech playback
+- Saaras v4 (`saaras:v4`, `mode="codemix"`) for Hinglish speech-to-text
+- Sarvam 105B (`sarvam-105b`, `reasoning_effort=None`) for grounded evaluation,
+  follow-up grading, and on-demand revision cards
+- Bulbul v4 Flash (`bulbul:v4-flash`) for persona-matched Hinglish TTS playback
 """
 
 from __future__ import annotations
 
 import base64
+import io
 import json
 import mimetypes
 import os
 import re
+import wave
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
+from pypdf import PdfReader
 from sarvamai import SarvamAI
 
 # Load .env from project root without overriding already-set env vars
@@ -33,7 +37,9 @@ PERSONA_SPEAKERS: dict[str, str] = {
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
 MIN_AUDIO_BYTES = 1000  # Avoid sending near-empty/corrupt clips
-MAX_HISTORY_TURNS = 3  # Keep prompt compact to save API credits
+MAX_PDF_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
+MAX_NOTES_CHARS = 3000  # Cap reference material to conserve API tokens
+MAX_CONTEXT_TURNS = 3  # Compact recap of earlier turns for Turn 2+ context
 
 MIME_FALLBACKS: dict[str, str] = {
     ".wav": "audio/wav",
@@ -54,27 +60,27 @@ EVALUATION_JSON_SCHEMA: dict[str, Any] = {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 10,
-                "description": "Score out of 10 based on accuracy and completeness.",
+                "description": "Score out of 10 strictly for the student's latest answer.",
             },
             "what_you_nailed": {
                 "type": "array",
                 "items": {"type": "string"},
                 "minItems": 1,
                 "maxItems": 2,
-                "description": "1-2 short bullet points highlighting correct ideas.",
+                "description": "1-2 short bullet points highlighting correct ideas in the latest answer.",
             },
             "missing_or_wrong": {
                 "type": "array",
                 "items": {"type": "string"},
                 "minItems": 1,
                 "maxItems": 2,
-                "description": "1-2 short bullet points highlighting key gaps or errors.",
+                "description": "1-2 short bullet points highlighting gaps or errors in the latest answer only.",
             },
             "spoken_feedback": {
                 "type": "string",
                 "description": (
                     "Concise, natural Hinglish spoken coaching reply strictly under "
-                    "400 characters, ending with ONE sharp viva follow-up question."
+                    "400 characters, ending with ONE fresh sharp viva follow-up question."
                 ),
             },
         },
@@ -84,6 +90,46 @@ EVALUATION_JSON_SCHEMA: dict[str, Any] = {
             "missing_or_wrong",
             "spoken_feedback",
         ],
+        "additionalProperties": False,
+    },
+}
+
+REVISION_CARDS_JSON_SCHEMA: dict[str, Any] = {
+    "name": "quick_revision_cards",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "cards": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "description": "Short 2-5 word concept heading.",
+                        },
+                        "concept_hinglish": {
+                            "type": "string",
+                            "description": "Bite-sized explanation in natural Roman Hinglish (1-2 short sentences).",
+                        },
+                        "key_takeaway": {
+                            "type": "string",
+                            "description": "One punchy exam/viva takeaway or formula/rule to remember.",
+                        },
+                    },
+                    "required": ["title", "concept_hinglish", "key_takeaway"],
+                    "additionalProperties": False,
+                },
+            },
+            "opening_viva_question": {
+                "type": "string",
+                "description": "One crisp opening viva question in natural Roman Hinglish.",
+            },
+        },
+        "required": ["cards", "opening_viva_question"],
         "additionalProperties": False,
     },
 }
@@ -101,6 +147,85 @@ def get_client() -> SarvamAI:
             "SARVAM_API_KEY is missing. Add your key to .env and restart the app."
         )
     return SarvamAI(api_subscription_key=api_key)
+
+
+def cap_reference_notes(text: str, max_chars: int = MAX_NOTES_CHARS) -> tuple[str, bool]:
+    """Normalize whitespace and cap reference notes length to save API credits."""
+    cleaned = re.sub(r"\n{3,}", "\n\n", (text or "").strip())
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    if len(cleaned) <= max_chars:
+        return cleaned, False
+    truncated = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
+    return truncated or cleaned[:max_chars].strip(), True
+
+
+def extract_notes_from_pdf(pdf_bytes: bytes) -> tuple[str, bool]:
+    """Extract readable text from an uploaded PDF and cap to MAX_NOTES_CHARS."""
+    if not pdf_bytes:
+        raise SarvamServiceError("The uploaded PDF file is empty.")
+    if len(pdf_bytes) > MAX_PDF_BYTES:
+        raise SarvamServiceError("PDF file is too large (max 10 MB).")
+
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+    except Exception as exc:
+        raise SarvamServiceError(
+            "Could not read the PDF file. Please make sure it isn't corrupted or password-protected."
+        ) from exc
+
+    if getattr(reader, "is_encrypted", False):
+        raise SarvamServiceError(
+            "This PDF is password-protected. Upload an unlocked PDF or paste the text instead."
+        )
+
+    chunks: list[str] = []
+    total_chars = 0
+    # Stop reading early once we comfortably exceed the cap
+    for page in reader.pages:
+        page_text = (page.extract_text() or "").strip()
+        if page_text:
+            chunks.append(page_text)
+            total_chars += len(page_text)
+            if total_chars >= MAX_NOTES_CHARS + 500:
+                break
+
+    combined = "\n\n".join(chunks).strip()
+    if len(combined) < 20:
+        raise SarvamServiceError(
+            "Couldn't extract text—this PDF may be scanned. Paste notes instead."
+        )
+
+    return cap_reference_notes(combined, MAX_NOTES_CHARS)
+
+
+def get_wav_duration_seconds(audio_bytes: bytes) -> float | None:
+    """Return WAV clip duration in seconds, or None if not a standard PCM WAV."""
+    if not audio_bytes or len(audio_bytes) < 44 or audio_bytes[:4] != b"RIFF":
+        return None
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wav_file:
+            frames = wav_file.getnframes()
+            rate = wav_file.getframerate()
+            if rate <= 0:
+                return None
+            return frames / float(rate)
+    except Exception:
+        return None
+
+
+def extract_last_question(spoken_feedback: str) -> str:
+    """Pull the trailing follow-up question sentence from a coach reply."""
+    text = re.sub(r"\s+", " ", (spoken_feedback or "").strip())
+    if not text:
+        return ""
+    if "?" not in text:
+        return text
+    # Split right before the question sentence starts (after prior '.', '!', or '?')
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    for part in reversed(parts):
+        if "?" in part:
+            return part.strip()
+    return text
 
 
 def _guess_mime_type(filename: str, provided_mime: str | None) -> str:
@@ -200,23 +325,46 @@ def transcribe_audio(
     return transcript
 
 
-def _build_system_prompt(topic: str, strictness: str) -> str:
+def _persona_instruction(strictness: str) -> str:
     if strictness == "Strict Viva Examiner":
-        persona = (
+        return (
             "You are a sharp, no-nonsense Strict Viva Examiner at a top Indian engineering college. "
             "Grade rigorously — don't hand out easy marks for vague hand-waving, and ask a probing "
             "follow-up question that tests true understanding."
         )
-    else:
-        persona = (
-            "You are a warm, encouraging Friendly Senior helping a junior revise right before a viva. "
-            "Celebrate what's right, gently point out the biggest gap, and ask one crisp follow-up "
-            "question to lock in the concept."
-        )
-
     return (
-        f"{persona}\n"
-        f"Topic being revised: {topic}\n\n"
+        "You are a warm, encouraging Friendly Senior helping a junior revise right before a viva. "
+        "Celebrate what's right, gently point out the biggest gap, and ask one crisp follow-up "
+        "question to lock in the concept."
+    )
+
+
+def _notes_block(reference_notes: str) -> str:
+    notes, _ = cap_reference_notes(reference_notes, MAX_NOTES_CHARS)
+    if not notes:
+        return ""
+    return (
+        "\nREFERENCE MATERIAL (GRADE STRICTLY AGAINST THIS):\n"
+        f'"""\n{notes}\n"""\n'
+        "Use the terminology, facts, and definitions from the reference material above as the "
+        "source of truth. Do not penalize the student for omitting details outside it.\n"
+    )
+
+
+def _build_evaluation_messages(
+    topic: str,
+    transcript: str,
+    strictness: str,
+    history: list[dict[str, Any]] | None = None,
+    reference_notes: str = "",
+    opening_question: str = "",
+) -> list[dict[str, str]]:
+    """Build cleanly scoped prompts for Turn 1 vs Turn 2+ to prevent re-grading old mistakes."""
+    persona = _persona_instruction(strictness)
+    notes_section = _notes_block(reference_notes)
+    prior_turns = history or []
+
+    json_rules = (
         "The student answered in Hinglish (Hindi + English technical terms). "
         "Return ONLY valid JSON matching the schema:\n"
         "- score: integer 0-10\n"
@@ -224,13 +372,94 @@ def _build_system_prompt(topic: str, strictness: str) -> str:
         "- missing_or_wrong: 1-2 short, specific gaps or misconceptions (English/Hinglish)\n"
         "- spoken_feedback: natural conversational Hinglish coaching reply (Roman script + "
         "standard English technical terms, easy to speak aloud, NO markdown/bullets/emojis) "
-        "strictly under 400 characters total, ending with ONE sharp viva follow-up question."
+        "strictly under 400 characters total, ending with ONE fresh sharp viva follow-up question."
     )
+
+    if not prior_turns:
+        if opening_question.strip():
+            scope_rules = (
+                f"TURN 1 — Grading scope: The student revised cards and is now answering your "
+                f"opening viva question.\n"
+                f"Opening question asked: \"{opening_question.strip()}\"\n"
+                "Grade ONLY how accurately and completely their answer addresses this opening question."
+            )
+            user_prompt = (
+                f"Topic: {topic}\n"
+                f"Opening viva question: {opening_question.strip()}\n"
+                f"Student's voice answer:\n{transcript}"
+            )
+        else:
+            scope_rules = (
+                "TURN 1 — Grading scope: Grade the student's full spoken explanation of the topic."
+            )
+            user_prompt = (
+                f"Topic: {topic}\n"
+                f"Student's full voice explanation:\n{transcript}"
+            )
+        system_prompt = f"{persona}\nTopic: {topic}\n{notes_section}\n{scope_rules}\n\n{json_rules}"
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+    # Turn 2+: grade STRICTLY on the latest answer to the previous follow-up question.
+    # Provide earlier turns only as brief background context — NOT as gradable messages.
+    last_turn = prior_turns[-1]
+    prev_feedback = (last_turn.get("evaluation", {}).get("spoken_feedback") or "").strip()
+    prev_question = (
+        (last_turn.get("follow_up_question") or "").strip()
+        or extract_last_question(prev_feedback)
+    )
+
+    asked_questions: list[str] = []
+    recap_lines: list[str] = []
+    for idx, turn in enumerate(prior_turns[-MAX_CONTEXT_TURNS:], start=max(1, len(prior_turns) - MAX_CONTEXT_TURNS + 1)):
+        q_text = (
+            (turn.get("follow_up_question") or "").strip()
+            or extract_last_question(turn.get("evaluation", {}).get("spoken_feedback", ""))
+        )
+        t_score = turn.get("evaluation", {}).get("score", "?")
+        t_ans = re.sub(r"\s+", " ", (turn.get("transcript") or "").strip())[:160]
+        if q_text:
+            asked_questions.append(q_text)
+        recap_lines.append(f"- Turn {idx} (already graded {t_score}/10): student said \"{t_ans}\"; asked \"{q_text}\"")
+
+    recap_block = "\n".join(recap_lines)
+    avoid_block = "\n".join(f"- {q}" for q in asked_questions) if asked_questions else "- (none)"
+
+    scope_rules = (
+        f"TURN {len(prior_turns) + 1} — STRICT GRADING SCOPE:\n"
+        "You MUST grade ONLY the student's latest answer to the CURRENT FOLLOW-UP QUESTION below.\n"
+        "CRITICAL RULES:\n"
+        "1. Earlier turns are ALREADY graded. Do NOT repeat, carry over, or re-penalize mistakes/gaps from earlier turns.\n"
+        "2. If the student answered the current follow-up question correctly, give them high marks (8-10/10) and praise them clearly!\n"
+        "3. In `missing_or_wrong`, mention ONLY a gap/error in THIS latest answer (if it's solid, mention one small nuance to push them further instead of dredging up old turns).\n"
+        "4. End `spoken_feedback` with ONE brand-new follow-up question — never repeat a question already asked below."
+    )
+
+    system_prompt = (
+        f"{persona}\n"
+        f"Topic: {topic}\n"
+        f"{notes_section}\n"
+        f"{scope_rules}\n\n"
+        f"Previously asked questions (do NOT repeat):\n{avoid_block}\n\n"
+        f"{json_rules}"
+    )
+
+    user_prompt = (
+        f"Brief background (DO NOT RE-GRADE):\n{recap_block}\n\n"
+        f"CURRENT FOLLOW-UP QUESTION TO GRADE AGAINST:\n\"{prev_question}\"\n\n"
+        f"STUDENT'S LATEST VOICE ANSWER (GRADE ONLY THIS):\n{transcript}"
+    )
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
 
 
 def _parse_json_content(content: str) -> dict[str, Any]:
     cleaned = content.strip()
-    # Handle rare fenced JSON output gracefully
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -262,19 +491,50 @@ def _normalize_evaluation(data: dict[str, Any]) -> dict[str, Any]:
     spoken = re.sub(r"\s+", " ", str(data.get("spoken_feedback", "")).strip())
     if not spoken:
         spoken = "Achha attempt tha! Ek aur detail batao — iska main edge case kya hota hai?"
-    # Soft safety cap so Bulbul stays concise even if the model drifts slightly
     if len(spoken) > 460:
         spoken = spoken[:457].rsplit(" ", 1)[0].rstrip(" ,;:") + "?"
 
     return {
         "score": score,
         "what_you_nailed": _clean_bullets(
-            data.get("what_you_nailed"), "Clear attempt at explaining the core idea."
+            data.get("what_you_nailed"), "Clear attempt at answering the core idea."
         ),
         "missing_or_wrong": _clean_bullets(
-            data.get("missing_or_wrong"), "Could go deeper on the underlying mechanism or trade-offs."
+            data.get("missing_or_wrong"),
+            "Could go one level deeper on a real-world edge case.",
         ),
         "spoken_feedback": spoken,
+    }
+
+
+def _normalize_revision_cards(data: dict[str, Any], topic: str) -> dict[str, Any]:
+    raw_cards = data.get("cards") if isinstance(data.get("cards"), list) else []
+    cards: list[dict[str, str]] = []
+    for idx, item in enumerate(raw_cards[:3], start=1):
+        if not isinstance(item, dict):
+            continue
+        title = re.sub(r"\s+", " ", str(item.get("title", "")).strip()) or f"Key Idea {idx}"
+        concept = re.sub(r"\s+", " ", str(item.get("concept_hinglish", "")).strip())
+        takeaway = re.sub(r"\s+", " ", str(item.get("key_takeaway", "")).strip())
+        if concept or takeaway:
+            cards.append(
+                {
+                    "title": title,
+                    "concept_hinglish": concept or f"{topic} ka ye core concept zaroor yaad rakho.",
+                    "key_takeaway": takeaway or "Explain it with one concrete example in the viva.",
+                }
+            )
+
+    if not cards:
+        raise SarvamServiceError("Could not generate revision cards. Please try again.")
+
+    opening_q = re.sub(r"\s+", " ", str(data.get("opening_viva_question", "")).strip())
+    if not opening_q:
+        opening_q = f"{topic} ka core idea 2 lines mein apne shabdon mein samjhao?"
+
+    return {
+        "cards": cards,
+        "opening_viva_question": opening_q,
     }
 
 
@@ -283,9 +543,11 @@ def evaluate_explanation(
     transcript: str,
     strictness: str = "Friendly Senior",
     history: list[dict[str, Any]] | None = None,
+    reference_notes: str = "",
+    opening_question: str = "",
     client: SarvamAI | None = None,
 ) -> dict[str, Any]:
-    """Grade a student's Hinglish transcript and generate a viva follow-up via Sarvam 105B."""
+    """Grade a student's Hinglish transcript and generate a fresh follow-up via Sarvam 105B."""
     clean_topic = topic.strip()
     clean_transcript = transcript.strip()
     if not clean_topic:
@@ -294,26 +556,14 @@ def evaluate_explanation(
         raise SarvamServiceError("Transcript is empty. Please record your explanation again.")
 
     sdk = client or get_client()
-
-    messages: list[dict[str, str]] = [
-        {"role": "system", "content": _build_system_prompt(clean_topic, strictness)}
-    ]
-
-    # Include compact recent turns so follow-up evaluation has conversation context
-    for turn in (history or [])[-MAX_HISTORY_TURNS:]:
-        prev_transcript = (turn.get("transcript") or "").strip()
-        prev_feedback = (turn.get("evaluation", {}).get("spoken_feedback") or "").strip()
-        if prev_transcript:
-            messages.append({"role": "user", "content": prev_transcript})
-        if prev_feedback:
-            messages.append({"role": "assistant", "content": prev_feedback})
-
-    user_prompt = (
-        f"Latest spoken explanation on '{clean_topic}':\n{clean_transcript}"
-        if not history
-        else f"Student's voice reply to your follow-up question on '{clean_topic}':\n{clean_transcript}"
+    messages = _build_evaluation_messages(
+        topic=clean_topic,
+        transcript=clean_transcript,
+        strictness=strictness,
+        history=history,
+        reference_notes=reference_notes,
+        opening_question=opening_question,
     )
-    messages.append({"role": "user", "content": user_prompt})
 
     try:
         response = sdk.chat.completions(
@@ -345,6 +595,68 @@ def evaluate_explanation(
         ) from exc
 
     return _normalize_evaluation(parsed)
+
+
+def generate_revision_cards(
+    topic: str,
+    reference_notes: str = "",
+    strictness: str = "Friendly Senior",
+    client: SarvamAI | None = None,
+) -> dict[str, Any]:
+    """Generate 3 bite-sized Hinglish revision cards + 1 opening viva question on demand."""
+    clean_topic = topic.strip()
+    if not clean_topic:
+        raise SarvamServiceError("Please enter a revision topic before generating cards.")
+
+    sdk = client or get_client()
+    persona = _persona_instruction(strictness)
+    notes_section = _notes_block(reference_notes)
+
+    system_prompt = (
+        f"{persona}\n"
+        f"Topic: {clean_topic}\n"
+        f"{notes_section}\n"
+        "Create a super crisp quick-revision deck with EXACTLY 3 bite-sized concept cards "
+        "in natural Roman Hinglish (easy for Indian college students to skim before a viva) "
+        "and ONE sharp opening viva question to test them right after."
+    )
+    user_prompt = (
+        f"Generate 3 concise Hinglish revision cards and 1 opening viva question for: {clean_topic}"
+    )
+
+    try:
+        response = sdk.chat.completions(
+            model=CHAT_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            reasoning_effort=None,
+            response_format={
+                "type": "json_schema",
+                "json_schema": REVISION_CARDS_JSON_SCHEMA,
+            },
+            temperature=0.4,
+            max_tokens=550,
+        )
+    except Exception as exc:
+        raise _format_api_error("Quick Revision Cards (Sarvam 105B)", exc) from exc
+
+    choices = getattr(response, "choices", None) or []
+    content = (getattr(choices[0].message, "content", "") if choices else "") or ""
+    if not content.strip():
+        raise SarvamServiceError(
+            "Sarvam 105B returned empty revision cards. Please try again."
+        )
+
+    try:
+        parsed = _parse_json_content(content)
+    except json.JSONDecodeError as exc:
+        raise SarvamServiceError(
+            "Could not parse revision cards from Sarvam 105B. Please retry."
+        ) from exc
+
+    return _normalize_revision_cards(parsed, clean_topic)
 
 
 def synthesize_speech(

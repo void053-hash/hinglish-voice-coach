@@ -1,3 +1,4 @@
 sarvamai
 streamlit
 python-dotenv
+pypdf
