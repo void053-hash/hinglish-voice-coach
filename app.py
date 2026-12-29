@@ -22,7 +22,13 @@ from sarvam_service import (
     transcribe_audio,
 )
 
-PRESET_TOPICS = ["Gradient Descent", "Bayes Theorem", "CAP Theorem", "Backpropagation"]
+TOPIC_PRESETS: dict[str, tuple[str, str]] = {
+    "Gradient Descent": ("Machine Learning", "College / M.Sc."),
+    "Thermodynamics": ("Physics", "Class 11 / JEE"),
+    "Bayes Theorem": ("Probability & Stats", "Undergraduate"),
+    "Sets & Relations": ("Mathematics", "Class 11"),
+}
+PRESET_TOPICS = list(TOPIC_PRESETS.keys())
 MAX_AUDIO_SECONDS = 30.0
 
 st.set_page_config(
@@ -43,10 +49,14 @@ CUSTOM_CSS = """
         color: #1E1E1E;
     }
 
-    /* Keep Streamlit's collapsed sidebar completely out of the way */
+    /* Keep Streamlit's collapsed sidebar, Deploy button, and header toolbar hidden for clean demos */
     [data-testid="stSidebarCollapsedControl"],
-    section[data-testid="stSidebar"] {
-        display: none;
+    section[data-testid="stSidebar"],
+    [data-testid="stToolbar"],
+    [data-testid="stAppDeployButton"],
+    [data-testid="stDecoration"],
+    header[data-testid="stHeader"] {
+        display: none !important;
     }
 
     /* Wide, centered container with compact above-the-fold spacing */
@@ -301,9 +311,9 @@ CUSTOM_CSS = """
         gap: 0.65rem;
     }
 
-    /* Subtle styling for expanders */
+    /* Subtle styling for expanders (blends cleanly inside white cards) */
     [data-testid="stExpander"] {
-        background-color: #FFFFFF;
+        background-color: #FAF8F5;
         border: 1px solid #EAE3D8;
         border-radius: 12px;
     }
@@ -332,6 +342,16 @@ CUSTOM_CSS = """
 """
 
 
+def _render_html(markup: str) -> None:
+    """Render HTML via st.markdown with zero leading indentation per line.
+
+    Prevents CommonMark/Streamlit from treating indented HTML lines after blank
+    lines (such as empty optional badges) as grey Markdown code blocks.
+    """
+    cleaned = "\n".join(line.strip() for line in markup.splitlines() if line.strip())
+    st.markdown(cleaned, unsafe_allow_html=True)
+
+
 def inject_styles() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
@@ -340,6 +360,10 @@ def init_state() -> None:
     st.session_state.setdefault("history", [])
     st.session_state.setdefault("active_topic", "Gradient Descent")
     st.session_state.setdefault("topic_input", "Gradient Descent")
+    st.session_state.setdefault("active_subject", "Machine Learning")
+    st.session_state.setdefault("subject_input", "Machine Learning")
+    st.session_state.setdefault("active_course_level", "College / M.Sc.")
+    st.session_state.setdefault("course_level_input", "College / M.Sc.")
     st.session_state.setdefault("last_preset", None)
     st.session_state.setdefault("strictness", "Friendly Senior")
     st.session_state.setdefault("turn_counter", 0)
@@ -397,33 +421,126 @@ def get_active_reference_notes() -> tuple[str, str, bool]:
     return capped, " + ".join(sources), truncated
 
 
-def build_cheat_sheet_markdown(topic: str, strictness: str, history: list[dict]) -> str:
-    """Build a clean, zero-credit Markdown revision cheat sheet from session history."""
+def build_cheat_sheet_html(
+    topic: str,
+    strictness: str,
+    history: list[dict],
+    subject: str = "",
+    course_level: str = "",
+) -> str:
+    """Build a self-contained, printable UTF-8 HTML revision cheat sheet (zero API calls)."""
     scores = [turn["evaluation"]["score"] for turn in history]
     avg_score = sum(scores) / len(scores) if scores else 0.0
-    lines = [
-        f"# Revision Cheat Sheet: {topic}",
-        "",
-        f"- **Coach Persona:** {strictness}",
-        f"- **Turns Completed:** {len(history)}",
-        f"- **Average Score:** {avg_score:.1f}/10",
-        "",
-    ]
+    topic_esc = html.escape(topic or "Revision Topic")
+    strictness_esc = html.escape(strictness)
+
+    meta_pills: list[str] = []
+    if (subject or "").strip():
+        meta_pills.append(f'<span class="pill">Subject: {html.escape(subject.strip())}</span>')
+    if (course_level or "").strip():
+        meta_pills.append(f'<span class="pill">Level: {html.escape(course_level.strip())}</span>')
+    meta_pills.append(f'<span class="pill">Persona: {strictness_esc}</span>')
+    meta_pills.append(f'<span class="pill">Turns: {len(history)}</span>')
+    meta_pills.append(f'<span class="pill pill-accent">Avg Score: {avg_score:.1f}/10</span>')
+
+    turns_html: list[str] = []
     for idx, turn in enumerate(history, start=1):
         ev = turn["evaluation"]
-        lines.append(f"## Turn {idx} — Score: {ev['score']}/10")
-        if turn.get("answered_question"):
-            lines.append(f"- **Question:** {turn['answered_question']}")
-        lines.append(f"- **Your Answer:** {turn['transcript']}")
-        lines.append("- **What You Nailed:**")
-        for item in ev["what_you_nailed"]:
-            lines.append(f"  - {item}")
-        lines.append("- **Gaps to Revise:**")
-        for item in ev["missing_or_wrong"]:
-            lines.append(f"  - {item}")
-        lines.append(f"- **Coach Note:** {ev['spoken_feedback']}")
-        lines.append("")
-    return "\n".join(lines).strip() + "\n"
+        score = ev["score"]
+        s_cls = "score-good" if score >= 8 else ("score-mid" if score >= 5 else "score-low")
+        q_html = (
+            f'<div class="meta-line"><strong>Question:</strong> {html.escape(turn["answered_question"])}</div>'
+            if turn.get("answered_question")
+            else ""
+        )
+        nailed_li = "".join(f"<li>{html.escape(item)}</li>" for item in ev["what_you_nailed"])
+        gaps_li = "".join(f"<li>{html.escape(item)}</li>" for item in ev["missing_or_wrong"])
+        turns_html.append(
+            f'<section class="turn-card">'
+            f'<div class="turn-head">'
+            f'<h2>Turn {idx}</h2>'
+            f'<span class="score-pill {s_cls}">{score}/10</span>'
+            f'</div>'
+            f'{q_html}'
+            f'<div class="answer-box"><strong>Your Answer:</strong> {html.escape(turn["transcript"])}</div>'
+            f'<div class="grid-2">'
+            f'<div class="box"><h3>✅ What You Nailed</h3><ul>{nailed_li}</ul></div>'
+            f'<div class="box"><h3>⚠️ Gaps to Revise</h3><ul>{gaps_li}</ul></div>'
+            f'</div>'
+            f'<div class="coach-box"><strong>🗣️ Coach Note &amp; Follow-up:</strong> {html.escape(ev["spoken_feedback"])}</div>'
+            f'</section>'
+        )
+
+    css = (
+        ":root { color-scheme: light; }"
+        "body { margin: 0; padding: 24px 16px; background: #FAF8F5; color: #1E1E1E;"
+        " font-family: 'Plus Jakarta Sans', 'Noto Sans Devanagari', 'Segoe UI', system-ui, sans-serif; line-height: 1.5; }"
+        ".sheet { max-width: 820px; margin: 0 auto; }"
+        ".toolbar { display: flex; justify-content: flex-end; margin-bottom: 14px; }"
+        ".print-btn { background: #C25934; color: #FFFFFF; border: none; border-radius: 10px;"
+        " padding: 10px 18px; font-size: 14px; font-weight: 700; cursor: pointer; }"
+        ".print-btn:hover { background: #A94B2A; }"
+        ".header { background: #FFFFFF; border: 1px solid #EAE3D8; border-radius: 16px;"
+        " padding: 22px 24px; margin-bottom: 16px; }"
+        ".eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;"
+        " color: #8A7F72; margin-bottom: 4px; }"
+        "h1 { margin: 0 0 12px 0; font-size: 26px; letter-spacing: -0.02em; }"
+        ".pills { display: flex; flex-wrap: wrap; gap: 8px; }"
+        ".pill { background: #F4EFE7; border: 1px solid #E6DED2; color: #46413A; border-radius: 999px;"
+        " padding: 4px 12px; font-size: 12px; font-weight: 600; }"
+        ".pill-accent { background: #FCECE6; border-color: #F2CFC2; color: #A2411F; }"
+        ".turn-card { background: #FFFFFF; border: 1px solid #EAE3D8; border-radius: 16px;"
+        " padding: 18px 20px; margin-bottom: 14px; break-inside: avoid; }"
+        ".turn-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }"
+        "h2 { margin: 0; font-size: 17px; }"
+        ".score-pill { border-radius: 999px; padding: 4px 12px; font-size: 13px; font-weight: 700; }"
+        ".score-good { background: #E8F5EC; color: #1E6B3A; border: 1px solid #C3E6CE; }"
+        ".score-mid { background: #FDF3DF; color: #8A5A00; border: 1px solid #F0DAA9; }"
+        ".score-low { background: #FBEAEA; color: #962A2A; border: 1px solid #F0C4C4; }"
+        ".meta-line { font-size: 13px; color: #6E665C; margin-bottom: 8px; }"
+        ".answer-box { background: #F4F1EB; border-radius: 10px; padding: 10px 12px;"
+        " font-size: 14px; margin-bottom: 10px; }"
+        ".grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }"
+        ".box { background: #FAF8F5; border: 1px solid #ECE6DC; border-radius: 10px; padding: 10px 12px; }"
+        "h3 { margin: 0 0 6px 0; font-size: 13px; color: #3D3832; }"
+        "ul { margin: 0; padding-left: 18px; font-size: 13.5px; }"
+        "li { margin-bottom: 3px; }"
+        ".coach-box { background: #FDF5F0; border-left: 4px solid #C25934; border-radius: 8px;"
+        " padding: 10px 12px; font-size: 14px; }"
+        ".footer { text-align: center; color: #8A7F72; font-size: 12px; margin-top: 18px; }"
+        "@media (max-width: 640px) { .grid-2 { grid-template-columns: 1fr; } }"
+        "@media print {"
+        " body { background: #FFFFFF; padding: 0; }"
+        " .no-print { display: none !important; }"
+        " .header, .turn-card { box-shadow: none; border-color: #D8D2C8; }"
+        "}"
+    )
+
+    return (
+        "<!DOCTYPE html>"
+        '<html lang="en">'
+        "<head>"
+        '<meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>Revision Cheat Sheet — {topic_esc}</title>"
+        f"<style>{css}</style>"
+        "</head>"
+        "<body>"
+        '<div class="sheet">'
+        '<div class="toolbar no-print">'
+        '<button class="print-btn" onclick="window.print()">🖨️ Print / Save as PDF</button>'
+        "</div>"
+        '<header class="header">'
+        '<div class="eyebrow">Hinglish Voice Revision Coach</div>'
+        f"<h1>{topic_esc}</h1>"
+        f'<div class="pills">{"".join(meta_pills)}</div>'
+        "</header>"
+        f'{"".join(turns_html)}'
+        '<div class="footer">Generated by Hinglish Voice Revision Coach · Powered by Sarvam AI (Saaras v4 · Sarvam 105B · Bulbul v4 Flash)</div>'
+        "</div>"
+        "</body>"
+        "</html>"
+    )
 
 
 def safe_filename_slug(topic: str) -> str:
@@ -461,28 +578,27 @@ def format_latency_strip(latency: dict[str, float | str | None] | None) -> str:
 
 
 def render_hero_banner() -> None:
-    st.markdown(
+    _render_html(
         """
         <div class="hero-banner">
-            <div class="hero-left">
-                <h1 class="hero-title">🎙️ Hinglish Voice Revision Coach</h1>
-                <p class="hero-sub">Speak your topic in Hinglish or revise quick cards — get instant viva grading, gaps, and a voice follow-up.</p>
-            </div>
-            <div class="pill-row">
-                <span class="pill pill-accent">Saaras v4 STT</span>
-                <span class="pill pill-accent">Sarvam 105B</span>
-                <span class="pill pill-accent">Bulbul v4 Flash</span>
-            </div>
+        <div class="hero-left">
+        <h1 class="hero-title">🎙️ Hinglish Voice Revision Coach</h1>
+        <p class="hero-sub">Speak your topic in Hinglish or revise quick cards — get instant viva grading, gaps, and a voice follow-up.</p>
         </div>
-        """,
-        unsafe_allow_html=True,
+        <div class="pill-row">
+        <span class="pill pill-accent">Saaras v4 STT</span>
+        <span class="pill pill-accent">Sarvam 105B</span>
+        <span class="pill pill-accent">Bulbul v4 Flash</span>
+        </div>
+        </div>
+        """
     )
 
 
 def render_setup_column(history: list[dict]) -> str:
     """Render left-column Setup & Material panel and return capped reference notes."""
     with st.container(border=True):
-        st.markdown('<div class="card-eyebrow">Setup &amp; Material</div>', unsafe_allow_html=True)
+        _render_html('<div class="card-eyebrow">Setup &amp; Material</div>')
 
         preset = st.pills(
             "Quick topics",
@@ -494,8 +610,13 @@ def render_setup_column(history: list[dict]) -> str:
         if preset != st.session_state.last_preset:
             st.session_state.last_preset = preset
             if preset:
+                preset_subject, preset_level = TOPIC_PRESETS[preset]
                 st.session_state.topic_input = preset
                 st.session_state.active_topic = preset
+                st.session_state.subject_input = preset_subject
+                st.session_state.active_subject = preset_subject
+                st.session_state.course_level_input = preset_level
+                st.session_state.active_course_level = preset_level
                 reset_session(clear_cards=True)
 
         topic = st.text_input(
@@ -504,6 +625,22 @@ def render_setup_column(history: list[dict]) -> str:
             placeholder="e.g., Gradient Descent, Bayes Theorem",
         ).strip()
         st.session_state.active_topic = topic
+
+        subj_col, level_col = st.columns(2)
+        with subj_col:
+            subject = st.text_input(
+                "Subject (optional)",
+                key="subject_input",
+                placeholder="e.g., Physics, Chemistry, ML",
+            ).strip()
+            st.session_state.active_subject = subject
+        with level_col:
+            course_level = st.text_input(
+                "Class / Course (optional)",
+                key="course_level_input",
+                placeholder="e.g., Class 11 JEE, B.Sc., M.Sc.",
+            ).strip()
+            st.session_state.active_course_level = course_level
 
         persona_choice = st.segmented_control(
             "Coach persona",
@@ -517,11 +654,10 @@ def render_setup_column(history: list[dict]) -> str:
         notes_text, notes_source, notes_truncated = get_active_reference_notes()
         if notes_text:
             cap_note = " (capped)" if notes_truncated else ""
-            st.markdown(
+            _render_html(
                 f'<div class="pill-row">'
                 f'<span class="pill pill-green">Grounded: {html.escape(notes_source)}{cap_note}</span>'
-                f"</div>",
-                unsafe_allow_html=True,
+                f"</div>"
             )
 
         gen_cards_clicked = st.button(
@@ -539,19 +675,77 @@ def render_setup_column(history: list[dict]) -> str:
             st.rerun()
 
         if history:
-            cheat_sheet_md = build_cheat_sheet_markdown(
+            cheat_sheet_html = build_cheat_sheet_html(
                 topic=st.session_state.active_topic or "Revision Topic",
                 strictness=st.session_state.strictness,
                 history=history,
+                subject=st.session_state.active_subject,
+                course_level=st.session_state.active_course_level,
             )
             st.download_button(
                 "📄 Download Revision Cheat Sheet",
-                data=cheat_sheet_md.encode("utf-8"),
-                file_name=f"revision-cheat-sheet-{safe_filename_slug(st.session_state.active_topic)}.md",
-                mime="text/markdown",
+                data=cheat_sheet_html.encode("utf-8"),
+                file_name=f"revision-cheat-sheet-{safe_filename_slug(st.session_state.active_topic)}.html",
+                mime="text/html",
                 use_container_width=True,
-                help="Zero API calls — exports your scores, nailed points, and gaps.",
+                help="Opens in your browser with a Print / Save as PDF button (zero API calls).",
             )
+
+        # Optional Reference Notes / PDF grounding inside the same cohesive card
+        expander_label = (
+            f"📎 Attach Topic Notes / PDF ({len(notes_text)} chars)"
+            if notes_text
+            else "📎 Attach Topic Notes / PDF (Optional)"
+        )
+        with st.expander(expander_label, expanded=False):
+            st.caption(
+                f"Paste notes or upload a PDF — grading follows your material strictly "
+                f"(capped at {MAX_NOTES_CHARS:,} chars)."
+            )
+            st.text_area(
+                "Paste key notes or assignment rubric",
+                key="notes_text",
+                height=100,
+                placeholder="Paste formulas, lecture bullets, or rubric here...",
+            )
+            uploaded_pdf = st.file_uploader(
+                "Or upload a .pdf file",
+                type=["pdf"],
+                key="notes_pdf_uploader",
+            )
+            if uploaded_pdf is not None:
+                pdf_bytes = uploaded_pdf.getvalue()
+                if pdf_bytes != st.session_state.notes_pdf_bytes:
+                    st.session_state.notes_pdf_bytes = pdf_bytes
+                    st.session_state.notes_pdf_name = uploaded_pdf.name
+                    try:
+                        extracted, was_truncated = extract_notes_from_pdf(pdf_bytes)
+                        st.session_state.notes_pdf_text = extracted
+                        st.session_state.notes_pdf_truncated = was_truncated
+                        st.session_state.notes_pdf_error = ""
+                    except SarvamServiceError as err:
+                        st.session_state.notes_pdf_text = ""
+                        st.session_state.notes_pdf_truncated = False
+                        st.session_state.notes_pdf_error = str(err)
+            elif st.session_state.notes_pdf_bytes is not None:
+                st.session_state.notes_pdf_bytes = None
+                st.session_state.notes_pdf_name = ""
+                st.session_state.notes_pdf_text = ""
+                st.session_state.notes_pdf_truncated = False
+                st.session_state.notes_pdf_error = ""
+
+            if st.session_state.notes_pdf_error:
+                st.warning(st.session_state.notes_pdf_error)
+            elif st.session_state.notes_pdf_text:
+                trim_msg = (
+                    f" (trimmed to {MAX_NOTES_CHARS:,} chars)"
+                    if st.session_state.notes_pdf_truncated
+                    else ""
+                )
+                st.success(
+                    f"Extracted {len(st.session_state.notes_pdf_text):,} chars from "
+                    f"{st.session_state.notes_pdf_name}{trim_msg}."
+                )
 
     if gen_cards_clicked:
         with st.spinner("Generating 3 Hinglish revision cards…"):
@@ -560,6 +754,8 @@ def render_setup_column(history: list[dict]) -> str:
                     topic=st.session_state.active_topic,
                     reference_notes=notes_text,
                     strictness=st.session_state.strictness,
+                    subject=st.session_state.active_subject,
+                    course_level=st.session_state.active_course_level,
                 )
                 st.session_state.revision_deck = {
                     "topic": st.session_state.active_topic,
@@ -573,62 +769,6 @@ def render_setup_column(history: list[dict]) -> str:
             except SarvamServiceError as err:
                 st.error(str(err))
 
-    # Optional Reference Notes / PDF grounding
-    expander_label = (
-        f"📎 Attach Topic Notes / PDF ({len(notes_text)} chars)"
-        if notes_text
-        else "📎 Attach Topic Notes / PDF (Optional)"
-    )
-    with st.expander(expander_label, expanded=False):
-        st.caption(
-            f"Paste notes or upload a PDF — grading follows your material strictly "
-            f"(capped at {MAX_NOTES_CHARS:,} chars)."
-        )
-        st.text_area(
-            "Paste key notes or assignment rubric",
-            key="notes_text",
-            height=100,
-            placeholder="Paste formulas, lecture bullets, or rubric here...",
-        )
-        uploaded_pdf = st.file_uploader(
-            "Or upload a .pdf file",
-            type=["pdf"],
-            key="notes_pdf_uploader",
-        )
-        if uploaded_pdf is not None:
-            pdf_bytes = uploaded_pdf.getvalue()
-            if pdf_bytes != st.session_state.notes_pdf_bytes:
-                st.session_state.notes_pdf_bytes = pdf_bytes
-                st.session_state.notes_pdf_name = uploaded_pdf.name
-                try:
-                    extracted, was_truncated = extract_notes_from_pdf(pdf_bytes)
-                    st.session_state.notes_pdf_text = extracted
-                    st.session_state.notes_pdf_truncated = was_truncated
-                    st.session_state.notes_pdf_error = ""
-                except SarvamServiceError as err:
-                    st.session_state.notes_pdf_text = ""
-                    st.session_state.notes_pdf_truncated = False
-                    st.session_state.notes_pdf_error = str(err)
-        elif st.session_state.notes_pdf_bytes is not None:
-            st.session_state.notes_pdf_bytes = None
-            st.session_state.notes_pdf_name = ""
-            st.session_state.notes_pdf_text = ""
-            st.session_state.notes_pdf_truncated = False
-            st.session_state.notes_pdf_error = ""
-
-        if st.session_state.notes_pdf_error:
-            st.warning(st.session_state.notes_pdf_error)
-        elif st.session_state.notes_pdf_text:
-            trim_msg = (
-                f" (trimmed to {MAX_NOTES_CHARS:,} chars)"
-                if st.session_state.notes_pdf_truncated
-                else ""
-            )
-            st.success(
-                f"Extracted {len(st.session_state.notes_pdf_text):,} chars from "
-                f"{st.session_state.notes_pdf_name}{trim_msg}."
-            )
-
     notes_text, _, _ = get_active_reference_notes()
     return notes_text
 
@@ -641,14 +781,13 @@ def render_revision_cards() -> str:
 
     deck = bundle["deck"]
     deck_topic = bundle["topic"]
-    opening_q = deck["opening_viva_question"]
+    opening_q = deck.get("opening_question") or deck.get("opening_viva_question") or ""
 
     with st.container(border=True):
         header_l, header_r = st.columns([4, 1])
         with header_l:
-            st.markdown(
-                f'<div class="card-eyebrow">Quick Revision Cards · {html.escape(deck_topic)}</div>',
-                unsafe_allow_html=True,
+            _render_html(
+                f'<div class="card-eyebrow">Quick Revision Cards · {html.escape(deck_topic)}</div>'
             )
         with header_r:
             if st.button("Hide", key="hide_cards", use_container_width=True):
@@ -662,29 +801,23 @@ def render_revision_cards() -> str:
             with cols[idx]:
                 title_esc = html.escape(card["title"])
                 if is_flipped:
-                    body_esc = html.escape(card["key_takeaway"])
-                    st.markdown(
-                        f"""
-                        <div class="rev-card rev-card-flipped">
-                            <div class="card-eyebrow">Key Takeaway · {idx + 1}/3</div>
-                            <div class="rev-card-title">{title_esc}</div>
-                            <div class="rev-card-body">{body_esc}</div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
+                    body_esc = html.escape(card.get("back") or card.get("key_takeaway") or "")
+                    _render_html(
+                        f'<div class="rev-card rev-card-flipped">'
+                        f'<div class="card-eyebrow">Key Takeaway · {idx + 1}/3</div>'
+                        f'<div class="rev-card-title">{title_esc}</div>'
+                        f'<div class="rev-card-body">{body_esc}</div>'
+                        f'</div>'
                     )
                     btn_label = "Show Concept"
                 else:
-                    body_esc = html.escape(card["concept_hinglish"])
-                    st.markdown(
-                        f"""
-                        <div class="rev-card">
-                            <div class="card-eyebrow">Concept · {idx + 1}/3</div>
-                            <div class="rev-card-title">{title_esc}</div>
-                            <div class="rev-card-body">{body_esc}</div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
+                    body_esc = html.escape(card.get("front") or card.get("concept_hinglish") or "")
+                    _render_html(
+                        f'<div class="rev-card">'
+                        f'<div class="card-eyebrow">Concept · {idx + 1}/3</div>'
+                        f'<div class="rev-card-title">{title_esc}</div>'
+                        f'<div class="rev-card-body">{body_esc}</div>'
+                        f'</div>'
                     )
                     btn_label = "Flip / Takeaway"
 
@@ -692,15 +825,13 @@ def render_revision_cards() -> str:
                     st.session_state.card_flips[idx] = not is_flipped
                     st.rerun()
 
-        st.markdown(
-            f"""
-            <div class="prompt-banner" style="margin-top:0.5rem;margin-bottom:0;">
-                <div class="card-eyebrow" style="color:#A2411F;">Opening Viva Question</div>
-                {html.escape(opening_q)}
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        if opening_q:
+            _render_html(
+                f'<div class="prompt-banner" style="margin-top:0.5rem;margin-bottom:0;">'
+                f'<div class="card-eyebrow" style="color:#A2411F;">Opening Viva Question</div>'
+                f'{html.escape(opening_q)}'
+                f'</div>'
+            )
 
     return opening_q
 
@@ -721,65 +852,50 @@ def render_turn(turn: dict, index: int, is_latest: bool) -> None:
     spoken_esc = html.escape(evaluation["spoken_feedback"])
 
     latest_badge = '<span class="pill pill-latest">Latest</span>' if is_latest else ""
-    mode_badge = (
-        '<span class="pill">Typed</span>' if turn.get("input_mode") == "typed" else ""
-    )
+    mode_badge = '<span class="pill">Typed</span>' if turn.get("input_mode") == "typed" else ""
     wrapper_cls = "latest-accent" if is_latest else ""
 
     with st.container(border=True):
-        st.markdown(
-            f"""
-            <div class="{wrapper_cls}">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:0.45rem;flex-wrap:wrap;">
-                    <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
-                        <span style="font-weight:700;font-size:0.98rem;color:#1E1E1E;">Turn {index} · {label}</span>
-                        {latest_badge}
-                        {mode_badge}
-                    </div>
-                    <span class="pill pill-score {score_cls}">{score}/10</span>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        _render_html(
+            f'<div class="{wrapper_cls}">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;gap:0.45rem;flex-wrap:wrap;">'
+            f'<div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">'
+            f'<span style="font-weight:700;font-size:0.98rem;color:#1E1E1E;">Turn {index} · {label}</span>'
+            f'{latest_badge}{mode_badge}'
+            f'</div>'
+            f'<span class="pill pill-score {score_cls}">{score}/10</span>'
+            f'</div>'
+            f'</div>'
         )
 
         if turn.get("answered_question"):
-            st.markdown(
+            _render_html(
                 f'<div style="font-size:0.79rem;color:#6E665C;">'
-                f'<strong>Answering:</strong> {html.escape(turn["answered_question"])}</div>',
-                unsafe_allow_html=True,
+                f'<strong>Answering:</strong> {html.escape(turn["answered_question"])}</div>'
             )
 
-        st.markdown(
-            f'<div class="user-transcript"><strong>You said:</strong> {transcript_esc}</div>',
-            unsafe_allow_html=True,
+        _render_html(
+            f'<div class="user-transcript"><strong>You said:</strong> {transcript_esc}</div>'
         )
 
         nailed_col, gap_col = st.columns(2)
         with nailed_col:
-            st.markdown(
-                f"""
-                <div class="feedback-box">
-                    <div class="feedback-box-title">✅ What you nailed</div>
-                    <ul>{nailed_html}</ul>
-                </div>
-                """,
-                unsafe_allow_html=True,
+            _render_html(
+                f'<div class="feedback-box">'
+                f'<div class="feedback-box-title">✅ What you nailed</div>'
+                f'<ul>{nailed_html}</ul>'
+                f'</div>'
             )
         with gap_col:
-            st.markdown(
-                f"""
-                <div class="feedback-box">
-                    <div class="feedback-box-title">⚠️ Missing or focus next</div>
-                    <ul>{gap_html}</ul>
-                </div>
-                """,
-                unsafe_allow_html=True,
+            _render_html(
+                f'<div class="feedback-box">'
+                f'<div class="feedback-box-title">⚠️ Missing or focus next</div>'
+                f'<ul>{gap_html}</ul>'
+                f'</div>'
             )
 
-        st.markdown(
-            f'<div class="spoken-reply"><strong>🗣️ Coach &amp; Next Question:</strong> {spoken_esc}</div>',
-            unsafe_allow_html=True,
+        _render_html(
+            f'<div class="spoken-reply"><strong>🗣️ Coach &amp; Next Question:</strong> {spoken_esc}</div>'
         )
 
         audio_bytes = turn.get("audio_bytes")
@@ -794,7 +910,7 @@ def render_turn(turn: dict, index: int, is_latest: bool) -> None:
 
         latency_html = format_latency_strip(turn.get("latency"))
         if latency_html:
-            st.markdown(latency_html, unsafe_allow_html=True)
+            _render_html(latency_html)
 
 
 def render_viva_desk(history: list[dict], notes_text: str, opening_q: str) -> None:
@@ -807,7 +923,7 @@ def render_viva_desk(history: list[dict], notes_text: str, opening_q: str) -> No
             (history[-1].get("follow_up_question") or "").strip()
             or extract_last_question(history[-1]["evaluation"]["spoken_feedback"])
         )
-        eyebrow = f"Live Viva Desk · Turn {len(history) + 1} Follow-up"
+        eyebrow = f"Answer Follow-up Question · Turn {len(history) + 1}"
         prompt_html = f'<strong>Question to answer:</strong> {html.escape(current_question)}'
         mic_label = "Tap mic & answer this follow-up in Hinglish (15–30s)"
         active_opening_q = ""
@@ -829,8 +945,8 @@ def render_viva_desk(history: list[dict], notes_text: str, opening_q: str) -> No
         active_opening_q = ""
 
     with st.container(border=True):
-        st.markdown(f'<div class="card-eyebrow">{eyebrow}</div>', unsafe_allow_html=True)
-        st.markdown(f'<div class="prompt-banner">{prompt_html}</div>', unsafe_allow_html=True)
+        _render_html(f'<div class="card-eyebrow">{eyebrow}</div>')
+        _render_html(f'<div class="prompt-banner">{prompt_html}</div>')
 
         recorded_audio = st.audio_input(mic_label, key=f"mic_{turn_key}")
 
@@ -950,6 +1066,8 @@ def render_viva_desk(history: list[dict], notes_text: str, opening_q: str) -> No
                 history=history,
                 reference_notes=notes_text,
                 opening_question=active_opening_q,
+                subject=st.session_state.active_subject,
+                course_level=st.session_state.active_course_level,
                 client=client,
             )
             llm_latency = round(time.perf_counter() - t1, 2)
@@ -1016,23 +1134,32 @@ def main() -> None:
             st.success(st.session_state.status_notice)
             st.session_state.status_notice = ""
 
-        opening_q = render_revision_cards()
-        render_viva_desk(history, notes_text, opening_q)
-
-        if history:
-            st.markdown(
-                f'<div class="card-eyebrow" style="margin:0.55rem 0 0.15rem 0;">'
-                f'Evaluated Turns · {html.escape(st.session_state.active_topic)} '
-                f'({len(history)} {"turn" if len(history) == 1 else "turns"})</div>',
-                unsafe_allow_html=True,
+        if not history:
+            # Turn 1: optional Quick Revision Cards right above the Viva Recording Desk
+            opening_q = render_revision_cards()
+            render_viva_desk(history, notes_text, opening_q)
+        else:
+            # Turn 2+: Listen to Latest Coach Feedback -> Speak Follow-up -> Older Turns collapsed
+            render_turn(
+                history[-1],
+                index=len(history),
+                is_latest=True,
             )
-            # Show newest turn first right below the desk with clear Latest highlight
-            for idx in range(len(history), 0, -1):
-                render_turn(
-                    history[idx - 1],
-                    index=idx,
-                    is_latest=(idx == len(history)),
-                )
+            render_viva_desk(history, notes_text, opening_q="")
+
+            older_turns = history[:-1]
+            if older_turns:
+                with st.expander(f"Previous Turns ({len(older_turns)})", expanded=False):
+                    for idx in range(len(older_turns), 0, -1):
+                        render_turn(
+                            older_turns[idx - 1],
+                            index=idx,
+                            is_latest=False,
+                        )
+
+            if st.session_state.revision_deck:
+                with st.expander("Quick Revision Cards", expanded=False):
+                    render_revision_cards()
 
 
 if __name__ == "__main__":

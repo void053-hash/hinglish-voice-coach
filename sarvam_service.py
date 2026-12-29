@@ -111,25 +111,25 @@ REVISION_CARDS_JSON_SCHEMA: dict[str, Any] = {
                             "type": "string",
                             "description": "Short 2-5 word concept heading.",
                         },
-                        "concept_hinglish": {
+                        "front": {
                             "type": "string",
                             "description": "Bite-sized explanation in natural Roman Hinglish (1-2 short sentences).",
                         },
-                        "key_takeaway": {
+                        "back": {
                             "type": "string",
                             "description": "One punchy exam/viva takeaway or formula/rule to remember.",
                         },
                     },
-                    "required": ["title", "concept_hinglish", "key_takeaway"],
+                    "required": ["title", "front", "back"],
                     "additionalProperties": False,
                 },
             },
-            "opening_viva_question": {
+            "opening_question": {
                 "type": "string",
                 "description": "One crisp opening viva question in natural Roman Hinglish.",
             },
         },
-        "required": ["cards", "opening_viva_question"],
+        "required": ["cards", "opening_question"],
         "additionalProperties": False,
     },
 }
@@ -351,6 +351,25 @@ def _notes_block(reference_notes: str) -> str:
     )
 
 
+def _context_block(subject: str = "", course_level: str = "") -> str:
+    """Format optional Subject and Class/Course tailoring instructions when provided."""
+    clean_subject = (subject or "").strip()
+    clean_level = (course_level or "").strip()
+    if not clean_subject and not clean_level:
+        return ""
+    lines = ["ACADEMIC CONTEXT (TAILOR DEPTH, TERMINOLOGY & CONVENTIONS):"]
+    if clean_subject:
+        lines.append(f"- Subject: {clean_subject}")
+    if clean_level:
+        lines.append(f"- Class / Course Level: {clean_level}")
+    lines.append(
+        "Follow the exact terminology, sign/notation conventions, and rigor expected for this "
+        "subject and level (for example, Physics vs. Chemistry conventions when relevant). "
+        "Calibrate the follow-up question difficulty accordingly."
+    )
+    return "\n" + "\n".join(lines) + "\n"
+
+
 def _build_evaluation_messages(
     topic: str,
     transcript: str,
@@ -358,9 +377,12 @@ def _build_evaluation_messages(
     history: list[dict[str, Any]] | None = None,
     reference_notes: str = "",
     opening_question: str = "",
+    subject: str = "",
+    course_level: str = "",
 ) -> list[dict[str, str]]:
     """Build cleanly scoped prompts for Turn 1 vs Turn 2+ to prevent re-grading old mistakes."""
     persona = _persona_instruction(strictness)
+    context_section = _context_block(subject, course_level)
     notes_section = _notes_block(reference_notes)
     prior_turns = history or []
 
@@ -396,7 +418,10 @@ def _build_evaluation_messages(
                 f"Topic: {topic}\n"
                 f"Student's full voice explanation:\n{transcript}"
             )
-        system_prompt = f"{persona}\nTopic: {topic}\n{notes_section}\n{scope_rules}\n\n{json_rules}"
+        system_prompt = (
+            f"{persona}\nTopic: {topic}\n{context_section}{notes_section}\n"
+            f"{scope_rules}\n\n{json_rules}"
+        )
         return [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -440,6 +465,7 @@ def _build_evaluation_messages(
     system_prompt = (
         f"{persona}\n"
         f"Topic: {topic}\n"
+        f"{context_section}"
         f"{notes_section}\n"
         f"{scope_rules}\n\n"
         f"Previously asked questions (do NOT repeat):\n{avoid_block}\n\n"
@@ -459,17 +485,26 @@ def _build_evaluation_messages(
 
 
 def _parse_json_content(content: str) -> dict[str, Any]:
-    cleaned = content.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+    """Parse JSON resiliently across markdown fences and extra text around braces."""
+    cleaned = (content or "").strip()
+    # Strip fenced code blocks anywhere in the string
+    fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
     try:
-        return json.loads(cleaned)
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
     except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-        if not match:
-            raise
-        return json.loads(match.group(0))
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(cleaned[start : end + 1])
+
+    raise json.JSONDecodeError("No JSON object found in model response.", cleaned, 0)
 
 
 def _normalize_evaluation(data: dict[str, Any]) -> dict[str, Any]:
@@ -513,28 +548,64 @@ def _normalize_revision_cards(data: dict[str, Any], topic: str) -> dict[str, Any
     for idx, item in enumerate(raw_cards[:3], start=1):
         if not isinstance(item, dict):
             continue
-        title = re.sub(r"\s+", " ", str(item.get("title", "")).strip()) or f"Key Idea {idx}"
-        concept = re.sub(r"\s+", " ", str(item.get("concept_hinglish", "")).strip())
-        takeaway = re.sub(r"\s+", " ", str(item.get("key_takeaway", "")).strip())
-        if concept or takeaway:
+        title = (
+            re.sub(
+                r"\s+",
+                " ",
+                str(item.get("title") or item.get("heading") or "").strip(),
+            )
+            or f"Key Idea {idx}"
+        )
+        front = re.sub(
+            r"\s+",
+            " ",
+            str(
+                item.get("front")
+                or item.get("concept_hinglish")
+                or item.get("concept")
+                or item.get("question")
+                or ""
+            ).strip(),
+        )
+        back = re.sub(
+            r"\s+",
+            " ",
+            str(
+                item.get("back")
+                or item.get("key_takeaway")
+                or item.get("takeaway")
+                or item.get("answer")
+                or ""
+            ).strip(),
+        )
+        if front or back:
             cards.append(
                 {
                     "title": title,
-                    "concept_hinglish": concept or f"{topic} ka ye core concept zaroor yaad rakho.",
-                    "key_takeaway": takeaway or "Explain it with one concrete example in the viva.",
+                    "front": front or f"{topic} ka ye core concept zaroor yaad rakho.",
+                    "back": back or "Explain it with one concrete example in the viva.",
                 }
             )
 
     if not cards:
         raise SarvamServiceError("Could not generate revision cards. Please try again.")
 
-    opening_q = re.sub(r"\s+", " ", str(data.get("opening_viva_question", "")).strip())
+    opening_q = re.sub(
+        r"\s+",
+        " ",
+        str(
+            data.get("opening_question")
+            or data.get("opening_viva_question")
+            or data.get("question")
+            or ""
+        ).strip(),
+    )
     if not opening_q:
         opening_q = f"{topic} ka core idea 2 lines mein apne shabdon mein samjhao?"
 
     return {
         "cards": cards,
-        "opening_viva_question": opening_q,
+        "opening_question": opening_q,
     }
 
 
@@ -545,6 +616,8 @@ def evaluate_explanation(
     history: list[dict[str, Any]] | None = None,
     reference_notes: str = "",
     opening_question: str = "",
+    subject: str = "",
+    course_level: str = "",
     client: SarvamAI | None = None,
 ) -> dict[str, Any]:
     """Grade a student's Hinglish transcript and generate a fresh follow-up via Sarvam 105B."""
@@ -563,6 +636,8 @@ def evaluate_explanation(
         history=history,
         reference_notes=reference_notes,
         opening_question=opening_question,
+        subject=subject,
+        course_level=course_level,
     )
 
     try:
@@ -601,6 +676,8 @@ def generate_revision_cards(
     topic: str,
     reference_notes: str = "",
     strictness: str = "Friendly Senior",
+    subject: str = "",
+    course_level: str = "",
     client: SarvamAI | None = None,
 ) -> dict[str, Any]:
     """Generate 3 bite-sized Hinglish revision cards + 1 opening viva question on demand."""
@@ -610,15 +687,18 @@ def generate_revision_cards(
 
     sdk = client or get_client()
     persona = _persona_instruction(strictness)
+    context_section = _context_block(subject, course_level)
     notes_section = _notes_block(reference_notes)
 
     system_prompt = (
         f"{persona}\n"
         f"Topic: {clean_topic}\n"
+        f"{context_section}"
         f"{notes_section}\n"
-        "Create a super crisp quick-revision deck with EXACTLY 3 bite-sized concept cards "
-        "in natural Roman Hinglish (easy for Indian college students to skim before a viva) "
-        "and ONE sharp opening viva question to test them right after."
+        "Create EXACTLY 3 concise quick-revision flashcards in natural Roman Hinglish "
+        "(easy for Indian students to skim before a viva) plus 1 sharp opening viva question.\n"
+        'Return ONLY valid JSON with this exact shape:\n'
+        '{"cards": [{"title": "...", "front": "...", "back": "..."}], "opening_question": "..."}'
     )
     user_prompt = (
         f"Generate 3 concise Hinglish revision cards and 1 opening viva question for: {clean_topic}"
@@ -637,7 +717,7 @@ def generate_revision_cards(
                 "json_schema": REVISION_CARDS_JSON_SCHEMA,
             },
             temperature=0.4,
-            max_tokens=550,
+            max_tokens=1200,
         )
     except Exception as exc:
         raise _format_api_error("Quick Revision Cards (Sarvam 105B)", exc) from exc
